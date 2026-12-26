@@ -322,7 +322,25 @@ def solve_one(U, masks_in):
 
 
 def main():
-    data = sys.stdin.buffer.read()
+    # Graders give one file in /input and expect /output/<id>.out;
+    # fall back to stdin/stdout for local sample checks.
+    import os
+
+    in_path = None
+    out_path = None
+    try:
+        names = [n for n in os.listdir("/input") if n.endswith(".in")]
+    except OSError:
+        names = []
+    if names:
+        in_path = os.path.join("/input", sorted(names)[0])
+        out_path = os.path.join(
+            "/output", os.path.splitext(os.path.basename(in_path))[0] + ".out"
+        )
+        with open(in_path, "rb") as fh:
+            data = fh.read()
+    else:
+        data = sys.stdin.buffer.read()
     if not data.split():
         return
     nums = list(map(int, data.split()))
@@ -346,7 +364,12 @@ def main():
                 pos += 1
             masks.append(m)
         out.append(str(solve_one(U, masks)))
-    sys.stdout.write("\n".join(out) + "\n")
+    text = "\n".join(out) + "\n"
+    if out_path:
+        os.makedirs("/output", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    sys.stdout.write(text)
 
 
 if __name__ == "__main__":

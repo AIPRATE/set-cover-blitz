@@ -77,3 +77,5 @@ empty sets, duplicates, uncoverable universes) and against a
 subset-DP on larger ones (U up to 18): no mismatches. On random
 U=40, M=64 instances (densities 0.1–0.3, fixed-size sets, planted
 covers) it averages roughly 3–20 ms per instance.
+
+Entry I/O: reads the batch from the single file in /input and writes answers to /output/<id>.out (stdin/stdout fallback for local sample checks).
