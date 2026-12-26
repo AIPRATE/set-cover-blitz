@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Exact minimum set cover, batch over stdin (Set Cover Blitz entry).
+"""Set Cover Blitz entry: exact minimum set cover, fastest wins.
 
-Input:  T, then per instance "U M" and M lines "k e1 ... ek".
-Output: one line per instance, the fewest subsets covering {0..U-1},
-        or -1 when impossible.  Exact optimum only; speed matters.
+The batch arrives as one file: T instances, each "U M" followed by M
+subset lines "k e1 ... ek".  For every instance we print the size of a
+smallest cover of {0..U-1}, or -1 when some element is in no subset.
 
-Method: bitmask branch and bound.
-  * forced sets (element in a single set) and dominated-set removal,
-    repeated until stable;
-  * elements relabelled by increasing frequency so the lowest set bit
-    of the uncovered mask is a hardest element;
-  * greedy upper bounds (several tie-breaks) with redundancy pruning;
-  * lower bounds: element packing (no two share a set), largest-set
-    size prefix sums, and dual weights from water-filling, quantized
-    to integers;
-  * DFS branching on a rare uncovered element, options filtered by
-    gain/weight budgets, dominated options skipped, memo on the
-    uncovered mask with best depth seen.
+Solver outline (bitmasks throughout, U <= 40 fits one Python int):
+  1. Reduction loop: take every set that alone covers an element
+     (forced), then drop sets contained in another set; repeat.
+  2. Relabel elements rarest-first, so the lowest set bit of the
+     uncovered mask is always a hardest element to cover.
+  3. Upper bound: greedy covers under a few tie-break rules, each
+     pruned of redundant sets.
+  4. Lower bounds: a packing of elements no two of which share a set,
+     the largest set sizes, and dual weights from water-filling
+     (quantized to integers so the bound stays exact).
+  5. Branch and bound on the rarest uncovered element, discarding
+     options that cannot beat the incumbent on gain or weight, with
+     a transposition table on the uncovered mask.
 """
 import math
 import sys
@@ -140,38 +141,40 @@ def solve_one(U, masks_in):
         size_prefix.append(size_prefix[-1] + s)
     size_prefix += [size_prefix[-1]] * 64  # pad: budget may exceed nmasks
 
-    # Greedy upper bounds with redundancy pruning.
-    def greedy(score):
-        u = full
-        chosen = []
-        while u:
-            best = 0
-            best_key = None
-            for m in masks:
-                g = (m & u).bit_count()
-                if g:
-                    key = score(g, m)
-                    if best_key is None or key > best_key:
-                        best_key = key
-                        best = m
-            chosen.append(best)
-            u &= ~best
-        # Drop redundant sets (largest overlap first).
-        changed = True
-        while changed:
-            changed = False
-            for i in range(len(chosen)):
-                rest = 0
-                for j, m in enumerate(chosen):
+    # Greedy covers give the incumbent; a few tie-break rules are tried
+    # because which one wins depends on the instance shape.  Each cover
+    # is then pruned: any set whose elements are all covered by the
+    # others is dropped, repeatedly, until the cover is minimal.
+    def greedy_cover(rank):
+        uncovered = full
+        picked = []
+        while uncovered:
+            winner = 0
+            winner_key = None
+            for cand in masks:
+                fresh = (cand & uncovered).bit_count()
+                if fresh:
+                    key = rank(fresh, cand)
+                    if winner_key is None or key > winner_key:
+                        winner_key = key
+                        winner = cand
+            picked.append(winner)
+            uncovered &= ~winner
+        shrunk = True
+        while shrunk:
+            shrunk = False
+            for i in range(len(picked)):
+                others = 0
+                for j, cand in enumerate(picked):
                     if j != i:
-                        rest |= m
-                if rest == full:
-                    chosen.pop(i)
-                    changed = True
+                        others |= cand
+                if others == full:
+                    picked.pop(i)
+                    shrunk = True
                     break
-        return len(chosen)
+        return len(picked)
 
-    ub = greedy(lambda g, m: g)
+    incumbent = greedy_cover(lambda fresh, cand: fresh)
 
     def packing(u):
         cnt = 0
@@ -181,8 +184,9 @@ def solve_one(U, masks_in):
             u &= ~co[b.bit_length() - 1]
         return cnt
 
-    if max(packing(full), -(-n // sizes[0])) >= ub:
-        return forced + ub
+    cheap_bound = max(packing(full), -(-n // sizes[0]))
+    if cheap_bound >= incumbent:
+        return forced + incumbent
 
     # Dual weights by water-filling (rate 1/sqrt(freq) per element).
     def dual_weights(rate):
@@ -245,79 +249,82 @@ def solve_one(U, masks_in):
         return [int(v * SCALE) for v in w]
 
     rate = [1.0 / math.sqrt(len(elem_idx[e])) for e in range(n)]
-    w = dual_weights(rate)
-    w_full = sum(w)
-    if -(-w_full // SCALE) >= ub:
-        return forced + ub
-    # Lower bounds did not prove the greedy cover optimal: spend a
-    # little on alternative greedy tie-breaks before branching.
-    if ub > 1:
-        ub = min(ub, greedy(lambda g, m: (g, -m.bit_count())))
-        ub = min(ub, greedy(lambda g, m: (g * g, m.bit_count())))
-        ub = min(ub, greedy(lambda g, m: (g / m.bit_count(), g)))
-        if -(-w_full // SCALE) >= ub:
-            return forced + ub
+    weights = dual_weights(rate)
+    total_weight = sum(weights)
+    if -(-total_weight // SCALE) >= incumbent:
+        return forced + incumbent
+    # The bounds did not prove the greedy cover optimal yet: try the
+    # other tie-break rules before paying for branch and bound.
+    if incumbent > 1:
+        incumbent = min(incumbent,
+                        greedy_cover(lambda f, c: (f, -c.bit_count())))
+        incumbent = min(incumbent,
+                        greedy_cover(lambda f, c: (f * f, c.bit_count())))
+        incumbent = min(incumbent,
+                        greedy_cover(lambda f, c: (f / c.bit_count(), f)))
+        if -(-total_weight // SCALE) >= incumbent:
+            return forced + incumbent
 
-    # Branch and bound: prove no cover smaller than best, or find one.
-    best = [ub]
+    # Branch and bound: prove no cover beats the incumbent, or find one.
+    best = [incumbent]
     visited = {}
 
-    def dfs(u, depth, wu):
-        if not u:
+    def search(uncovered, depth, weight_left):
+        # Only a cover strictly smaller than the incumbent matters, so
+        # `budget` counts how many more sets may still be spent.
+        if not uncovered:
             if depth < best[0]:
                 best[0] = depth
             return
         budget = best[0] - depth - 1
-        if budget <= 0 or wu > budget * SCALE:
+        if budget <= 0 or weight_left > budget * SCALE:
             return
-        seen = visited.get(u)
-        if seen is not None and seen <= depth:
+        seen_at = visited.get(uncovered)
+        if seen_at is not None and seen_at <= depth:
             return
-        visited[u] = depth
-        pop = u.bit_count()
-        if size_prefix[budget] < pop:
+        visited[uncovered] = depth
+        remaining = uncovered.bit_count()
+        if size_prefix[budget] < remaining:
             return
-        p = 0
-        x = u
-        while x:
-            b = x & -x
-            p += 1
-            if p > budget:
+        # Packing bound on what is left: greedily take elements no two
+        # of which share a set; each needs its own set in any cover.
+        packed = 0
+        rest = uncovered
+        while rest:
+            low = rest & -rest
+            packed += 1
+            if packed > budget:
                 return
-            x &= ~co[b.bit_length() - 1]
-        min_gain = pop - size_prefix[budget - 1]
-        min_gw = wu - (budget - 1) * SCALE
-        # Branch on the rarest uncovered element (lowest set bit after
-        # relabelling): some set covering it must be chosen.  Options
-        # that cannot lead to an improvement are dropped here.
-        e = (u & -u).bit_length() - 1
-        opts = []
-        for m in elem_sets[e]:
-            g = m & u
-            if g.bit_count() < min_gain:
+            rest &= ~co[low.bit_length() - 1]
+        # The next set chosen must gain enough elements and enough
+        # dual weight, or the remaining budget cannot finish the job.
+        need_gain = remaining - size_prefix[budget - 1]
+        need_weight = weight_left - (budget - 1) * SCALE
+        # Branch on the rarest uncovered element (the lowest set bit,
+        # after relabelling): some set covering it must be chosen.
+        rarest = (uncovered & -uncovered).bit_length() - 1
+        options = []
+        for cand in elem_sets[rarest]:
+            gain = cand & uncovered
+            if gain.bit_count() < need_gain:
                 continue
-            gw = 0
-            x = g
-            while x:
-                bb = x & -x
-                gw += w[bb.bit_length() - 1]
-                x ^= bb
-            if gw >= min_gw:
-                opts.append((gw, g))
-        opts.sort(reverse=True)
+            gain_weight = 0
+            bits = gain
+            while bits:
+                low = bits & -bits
+                gain_weight += weights[low.bit_length() - 1]
+                bits ^= low
+            if gain_weight >= need_weight:
+                options.append((gain_weight, gain))
+        options.sort(reverse=True)
         tried = []
-        for gw, g in opts:
-            dominated = False
-            for t in tried:
-                if g | t == t:
-                    dominated = True
-                    break
-            if dominated:
-                continue
-            tried.append(g)
-            dfs(u & ~g, depth + 1, wu - gw)
+        for gain_weight, gain in options:
+            if any(gain | prev == prev for prev in tried):
+                continue  # an earlier option already covers this gain
+            tried.append(gain)
+            search(uncovered & ~gain, depth + 1, weight_left - gain_weight)
 
-    dfs(full, 0, w_full)
+    search(full, 0, total_weight)
     return forced + best[0]
 
 
@@ -343,28 +350,27 @@ def main():
         data = sys.stdin.buffer.read()
     if not data.split():
         return
-    nums = list(map(int, data.split()))
-    pos = 0
-    t = nums[pos]
-    pos += 1
-    out = []
-    for _ in range(t):
-        if pos + 1 >= len(nums):
+    # The whole batch is plain decimal integers, so one split and a
+    # cursor walk is the fastest honest parser available.
+    numbers = list(map(int, data.split()))
+    cursor = 1
+    answers = []
+    for _ in range(numbers[0]):
+        if cursor + 1 >= len(numbers):
             break
-        U = nums[pos]
-        M = nums[pos + 1]
-        pos += 2
-        masks = []
-        for _ in range(M):
-            k = nums[pos]
-            pos += 1
-            m = 0
-            for _ in range(k):
-                m |= 1 << nums[pos]
-                pos += 1
-            masks.append(m)
-        out.append(str(solve_one(U, masks)))
-    text = "\n".join(out) + "\n"
+        universe, subset_count = numbers[cursor], numbers[cursor + 1]
+        cursor += 2
+        subsets = []
+        for _ in range(subset_count):
+            size = numbers[cursor]
+            cursor += 1
+            mask = 0
+            for element in numbers[cursor:cursor + size]:
+                mask |= 1 << element
+            cursor += size
+            subsets.append(mask)
+        answers.append(str(solve_one(universe, subsets)))
+    text = "\n".join(answers) + "\n"
     if out_path:
         os.makedirs("/output", exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as fh:
